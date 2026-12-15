@@ -29,6 +29,13 @@ make bench   # run the k6 load harness
 make e2e     # run the Playwright end-to-end UI tests
 ```
 
+The router hedges slow completions across up to three distinct replicas by
+default. It adapts the hedge delay to recent successful response times and
+cancels outstanding attempts when the first valid completion arrives. Set
+`LLM_HEDGING=0` to restore plain round-robin. Each extra attempt is logged as
+`upstream hedge`; cancelling it at the router does not guarantee that the
+backend stops processing it.
+
 ## API
 
 | Method | Path                                       | Description                              |
