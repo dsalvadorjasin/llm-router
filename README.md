@@ -29,6 +29,16 @@ make bench   # run the k6 load harness
 make e2e     # run the Playwright end-to-end UI tests
 ```
 
+Set `LLM_OUTLIER_EJECTION=1` when starting the router to enable outlier
+ejection (off by default). It keeps round-robin routing across active replicas
+and retains at least one target. A replica is ejected after three consecutive
+upstream 5xx or transport failures, or when its median over up to nine recent
+successful requests (minimum five) exceeds both twice the fastest active
+replica's median and that median plus 250 ms. Ejected replicas are checked
+every five seconds with `/healthz` and a small completion request; both must
+succeed and, when a peer median is available, the completion must be within
+the latency limit before round-robin resumes. User requests are not retried.
+
 ## API
 
 | Method | Path                                       | Description                              |
