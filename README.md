@@ -29,6 +29,15 @@ make bench   # run the k6 load harness
 make e2e     # run the Playwright end-to-end UI tests
 ```
 
+### Experimental upstream timeout and retry
+
+By default, the router forwards to one replica without a timeout. Set
+`LLM_UPSTREAM_ATTEMPT_TIMEOUT_SECONDS=1.5` to enable timeout retries. Each
+request starts in round-robin order and retries a timed-out attempt on the next
+untried replica. `LLM_UPSTREAM_REQUEST_BUDGET_SECONDS` (default: `3.8`) caps the
+time across all attempts. The router returns HTTP 504 if all attempts time out or
+the budget runs out. Upstream HTTP responses are not retried.
+
 ## API
 
 | Method | Path                                       | Description                              |
