@@ -607,6 +607,8 @@ def test_hedging_with_breaker_prefers_healthy_replicas_and_recovers(
             assert await pool.forward({}) == (200, {"completion": "u2"})
             breaker_clock[0] += 5
             assert await pool.forward({}) == (200, {"completion": "u2"})
+            assert await pool.forward({}) == (200, {"completion": "u2"})
+            breaker_clock[0] += 5
             assert await pool.forward({}) == (200, {"completion": "u1"})
             assert pool._policy._health.closed(tuple(urls)) == tuple(urls)
         finally:
@@ -614,10 +616,10 @@ def test_hedging_with_breaker_prefers_healthy_replicas_and_recovers(
 
     with caplog.at_level("INFO", logger="app.upstream"):
         asyncio.run(asyncio.wait_for(run(), 2))
-    assert hits == ["u1", "u2", "u2", "u1", "u2", "u1"]
+    assert hits == ["u1", "u2", "u2", "u1", "u2", "u2", "u1"]
     assert caplog.messages == [
-        f"upstream stats: strategy={strategy} requests=4 attempts=6 "
-        "multi_attempt=2 extra_load=0.500000"
+        f"upstream stats: strategy={strategy} requests=5 attempts=7 "
+        "multi_attempt=2 extra_load=0.400000"
     ]
 
 

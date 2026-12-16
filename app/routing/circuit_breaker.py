@@ -87,6 +87,8 @@ class ReplicaHealth:
         replica = observation.replica
         if observation.probe:
             replica.probing = False
+            if bad is None:
+                replica.open_until = monotonic() + self._cooldown
         if bad is not None and (
             observation.probe
             or (observation.was_closed and observation.generation == replica.generation)
