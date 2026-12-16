@@ -685,6 +685,27 @@ def test_timeout_retry_does_not_retry_4xx(monkeypatch):
     assert hits == ["u1"]
 
 
+@pytest.mark.parametrize("content", [b"", b"<html>Bad gateway</html>"])
+def test_timeout_retry_retries_non_json_5xx(monkeypatch, content):
+    hits = []
+
+    async def handler(request):
+        hits.append(request.url.host)
+        if request.url.host == "u1":
+            return httpx.Response(502, content=content)
+        return httpx.Response(200, json={"completion": "ok"})
+
+    async def run():
+        pool = _timeout_retry_pool(monkeypatch, handler, ["http://u1", "http://u2"])
+        try:
+            return await pool.forward({})
+        finally:
+            await pool.aclose()
+
+    assert asyncio.run(run()) == (200, {"completion": "ok"})
+    assert hits == ["u1", "u2"]
+
+
 def test_timeout_retry_final_attempt_gets_long_timeout(monkeypatch):
     hits: list[str] = []
 

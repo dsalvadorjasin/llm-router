@@ -47,7 +47,13 @@ class UpstreamPool:
                     resp.raise_for_status()
                 except httpx.HTTPStatusError as exc:
                     error = exc
-            return resp.status_code, resp.json()
+            try:
+                body = resp.json()
+            except ValueError:
+                if resp.status_code < 500:
+                    raise
+                body = {"detail": "upstream error"}
+            return resp.status_code, body
         except BaseException as exc:
             error = exc
             raise
