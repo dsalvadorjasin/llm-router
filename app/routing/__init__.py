@@ -35,11 +35,13 @@ def load_policy(strategy: str, urls: list[str]) -> RoutingPolicy:
     """Load the Policy class from the module matching the strategy name."""
     names = tuple(name.strip() for name in strategy.split(","))
     if len(names) > 1:
-        if len(names) == 2 and set(names) == {"hedging", "circuit-breaker"}:
-            from .circuit_breaker import ReplicaHealth
-            from .hedging import Policy
+        if len(names) == 2 and "circuit-breaker" in names:
+            sender = names[1] if names[0] == "circuit-breaker" else names[0]
+            if sender in {"hedging", "timeout-retry"}:
+                from .circuit_breaker import ReplicaHealth
 
-            return Policy(urls, health=ReplicaHealth(urls))
+                module = import_module(f"{__name__}.{sender.replace('-', '_')}")
+                return module.Policy(urls, health=ReplicaHealth(urls))
         raise ValueError(f"Unsupported ROUTING_STRATEGY combination: {strategy!r}")
     strategy = names[0]
     if not re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", strategy):

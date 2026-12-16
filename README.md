@@ -40,7 +40,13 @@ default points to the three replicas started by `make services`. Set
 | `round-robin` (default) | One attempt, rotating through the configured replicas. |
 | `hedging` | Ranks replicas by recent latency. If a response is slow or fails, sends additional attempts and cancels pending losers once a usable response arrives. |
 | `circuit-breaker` | Deprioritizes slow or unhealthy replicas and probes their recovery. By default makes up to three sequential attempts on timeout, network error or 5xx. |
-| `hedging,circuit-breaker` | Hedges using the breaker's health and recovery state to prioritize replicas. The hedging sender owns all attempts and timeouts; the breaker's sequential retries are not added on top. Either order works. |
+| `timeout-retry` | Retries timeouts, transport errors and 5xx on another replica, allowing a longer deadline for the final attempt. Temporarily ejects replicas after consecutive failures. |
+| `hedging,circuit-breaker` | Uses the breaker to prioritize replicas, with hedging as the only sender. |
+| `circuit-breaker,timeout-retry` | Uses the breaker to prioritize replicas, replacing timeout-retry's consecutive-failure ejection. Timeout-retry is the only sender. |
+
+Either order works in both combinations. They do not use the breaker's
+built-in retry loop. Hedging and timeout-retry are alternative senders and
+cannot be combined with each other.
 
 Use cross-replica hedging or retries only with replicas verified to return
 the same signature for the same prompt.
@@ -58,6 +64,12 @@ the same signature for the same prompt.
 | `CB_LATENCY_SECONDS`, `CB_BAD_RATE`, `CB_COOLDOWN_SECONDS` | `0.45` slow-attempt threshold, `0.35` failure/slow rate to open, `5` seconds before recovery probing. |
 | `CB_WINDOW`, `CB_MIN_SAMPLES` | `20` observations per replica, at least `5` before opening. |
 | `CB_ATTEMPT_TIMEOUT_SECONDS`, `CB_FINAL_TIMEOUT_SECONDS` | **Standalone only:** `0.19` seconds for the first two attempts, `5` for the final attempt. Set the first to `0` to disable timeouts and retries. |
+
+| Timeout-retry setting | Default |
+|-----------------------|---------|
+| `TIMEOUT_RETRY_ATTEMPT_TIMEOUT_MS`, `TIMEOUT_RETRY_FINAL_TIMEOUT_S` | `170` ms on retryable attempts, `10` seconds for the final attempt. |
+| `TIMEOUT_RETRY_MAX_ATTEMPTS` | `4` total attempts. |
+| `TIMEOUT_RETRY_EJECT_AFTER`, `TIMEOUT_RETRY_EJECT_COOLDOWN_S` | **Standalone only:** eject after `3` consecutive failures; allow a recovery trial after `5` seconds. |
 
 The router logs attempt totals at shutdown. Extra load is
 `(upstream attempts - forwarded requests) / forwarded requests`, counting

@@ -568,3 +568,220 @@ def test_hedging_with_breaker_prefers_healthy_replicas_and_recovers(
         f"upstream stats: strategy={strategy} requests=4 attempts=6 "
         "multi_attempt=2 extra_load=0.500000"
     ]
+
+
+def _timeout_retry_pool(monkeypatch, handler, urls, **env):
+    monkeypatch.setenv("ROUTING_STRATEGY", "timeout-retry")
+    for key, value in env.items():
+        monkeypatch.setenv(f"TIMEOUT_RETRY_{key}", str(value))
+    return UpstreamPool(urls=urls, transport=httpx.MockTransport(handler))
+
+
+def _host(request: httpx.Request) -> str:
+    return request.url.host
+
+
+def test_timeout_retry_retries_slow_attempt_on_different_replica(monkeypatch):
+    hits: list[str] = []
+
+    async def handler(request):
+        hits.append(_host(request))
+        if request.url.host == "u1":
+            await asyncio.sleep(1)
+        return httpx.Response(200, json={"completion": "ok", "host": request.url.host})
+
+    urls = ["http://u1:9000", "http://u2:9000", "http://u3:9000"]
+    pool = _timeout_retry_pool(monkeypatch, handler, urls, ATTEMPT_TIMEOUT_MS=50)
+
+    async def run():
+        try:
+            return await pool.forward({"prompt": "p"})
+        finally:
+            await pool.aclose()
+
+    assert asyncio.run(run()) == (200, {"completion": "ok", "host": "u2"})
+    assert hits == ["u1", "u2"]
+
+
+def test_timeout_retry_retries_5xx_and_transport_errors(monkeypatch):
+    hits: list[str] = []
+
+    async def handler(request):
+        hits.append(_host(request))
+        if request.url.host == "u1":
+            return httpx.Response(503, json={"detail": "busy"})
+        if request.url.host == "u2":
+            raise httpx.ConnectError("refused")
+        return httpx.Response(200, json={"completion": "ok"})
+
+    urls = ["http://u1:9000", "http://u2:9000", "http://u3:9000"]
+    pool = _timeout_retry_pool(monkeypatch, handler, urls)
+
+    async def run():
+        try:
+            return await pool.forward({"prompt": "p"})
+        finally:
+            await pool.aclose()
+
+    assert asyncio.run(run()) == (200, {"completion": "ok"})
+    assert hits == ["u1", "u2", "u3"]
+
+
+def test_timeout_retry_does_not_retry_4xx(monkeypatch):
+    hits: list[str] = []
+
+    async def handler(request):
+        hits.append(_host(request))
+        return httpx.Response(422, json={"detail": "bad"})
+
+    pool = _timeout_retry_pool(monkeypatch, handler, ["http://u1:9000", "http://u2:9000"])
+
+    async def run():
+        try:
+            return await pool.forward({"prompt": "p"})
+        finally:
+            await pool.aclose()
+
+    assert asyncio.run(run()) == (422, {"detail": "bad"})
+    assert hits == ["u1"]
+
+
+def test_timeout_retry_final_attempt_gets_long_timeout(monkeypatch):
+    hits: list[str] = []
+
+    async def handler(request):
+        hits.append(_host(request))
+        await asyncio.sleep(0.15)
+        return httpx.Response(200, json={"completion": "slow"})
+
+    urls = ["http://u1:9000", "http://u2:9000"]
+    pool = _timeout_retry_pool(
+        monkeypatch, handler, urls, ATTEMPT_TIMEOUT_MS=20, MAX_ATTEMPTS=3, FINAL_TIMEOUT_S=5
+    )
+
+    async def run():
+        try:
+            return await pool.forward({"prompt": "p"})
+        finally:
+            await pool.aclose()
+
+    assert asyncio.run(run()) == (200, {"completion": "slow"})
+    assert hits == ["u1", "u2", "u1"]
+
+
+def test_timeout_retry_returns_last_5xx_and_raises_last_error(monkeypatch):
+    async def busy(request):
+        return httpx.Response(503, json={"detail": "busy"})
+
+    async def down(request):
+        raise httpx.ConnectError("refused")
+
+    urls = ["http://u1:9000", "http://u2:9000"]
+
+    async def run(handler):
+        pool = _timeout_retry_pool(monkeypatch, handler, urls, MAX_ATTEMPTS=2)
+        try:
+            return await pool.forward({"prompt": "p"})
+        finally:
+            await pool.aclose()
+
+    assert asyncio.run(run(busy)) == (503, {"detail": "busy"})
+    with pytest.raises(httpx.ConnectError):
+        asyncio.run(run(down))
+
+
+def test_timeout_retry_ejects_failing_replica_and_readmits_after_trial(monkeypatch):
+    hits: list[str] = []
+    healthy = {"u1"}
+
+    async def handler(request):
+        hits.append(_host(request))
+        if request.url.host == "u1" and "u1" not in healthy:
+            return httpx.Response(500, json={"detail": "down"})
+        return httpx.Response(200, json={"completion": "ok"})
+
+    urls = ["http://u1:9000", "http://u2:9000", "http://u3:9000"]
+    pool = _timeout_retry_pool(monkeypatch, handler, urls, EJECT_AFTER=2, EJECT_COOLDOWN_S=60)
+    policy = pool._policy
+    clock = [1000.0]
+    monkeypatch.setattr("app.routing.timeout_retry.monotonic", lambda: clock[0])
+
+    async def run(n):
+        return [await pool.forward({"prompt": "p"}) for _ in range(n)]
+
+    async def scenario():
+        try:
+            healthy.clear()
+            assert all(r[0] == 200 for r in await run(6))
+            first_seen = len(hits)
+            assert all(r[0] == 200 for r in await run(6))
+            assert "u1" not in hits[first_seen:]
+
+            clock[0] += 61
+            healthy.add("u1")
+            assert all(r[0] == 200 for r in await run(6))
+            assert hits[-6:].count("u1") == 2
+        finally:
+            await pool.aclose()
+
+    asyncio.run(scenario())
+    assert policy._state["http://u1:9000"].ejected_until == 0
+
+
+def test_timeout_retry_failed_trial_reejects_and_only_one_trial_in_flight(monkeypatch):
+    urls = ["http://u1:9000", "http://u2:9000"]
+    monkeypatch.setenv("TIMEOUT_RETRY_EJECT_COOLDOWN_S", "10")
+    from app.routing import load_policy
+
+    policy = load_policy("timeout-retry", urls)
+    clock = [0.0]
+    monkeypatch.setattr("app.routing.timeout_retry.monotonic", lambda: clock[0])
+    for _ in range(policy.eject_after):
+        policy._record(urls[0], ok=False)
+    assert [policy.pick() for _ in range(4)] == [urls[1]] * 4
+
+    clock[0] = 11
+    picks = [policy.pick() for _ in range(4)]
+    assert picks.count(urls[0]) == 1
+    policy._record(urls[0], ok=False)
+    assert policy._state[urls[0]].ejected_until == 21
+    assert [policy.pick() for _ in range(4)] == [urls[1]] * 4
+
+
+def test_timeout_retry_with_breaker_uses_one_sender_and_one_health_policy(
+    monkeypatch, breaker_clock
+):
+    monkeypatch.setenv("ROUTING_STRATEGY", "circuit-breaker,timeout-retry")
+    monkeypatch.setenv("CB_MIN_SAMPLES", "1")
+    monkeypatch.setenv("TIMEOUT_RETRY_ATTEMPT_TIMEOUT_MS", "20")
+    monkeypatch.setenv("TIMEOUT_RETRY_EJECT_AFTER", "10")
+    hits = []
+
+    async def handler(request):
+        assert request.extensions["timeout"]["read"] == 0.02
+        host = _host(request)
+        hits.append(host)
+        if host == "u1" and hits.count("u1") == 1:
+            await asyncio.Future()
+        return httpx.Response(200, json={"host": host})
+
+    async def run():
+        pool = UpstreamPool(
+            urls=["http://u1", "http://u2"], transport=httpx.MockTransport(handler)
+        )
+        try:
+            assert await pool.forward({}) == (200, {"host": "u2"})
+            assert await pool.forward({}) == (200, {"host": "u2"})
+            breaker_clock[0] += 5
+            assert await pool.forward({}) == (200, {"host": "u1"})
+        finally:
+            await pool.aclose()
+
+    asyncio.run(asyncio.wait_for(run(), 2))
+    assert hits == ["u1", "u2", "u2", "u1"]
+
+
+def test_routing_rejects_multiple_senders(monkeypatch):
+    monkeypatch.setenv("ROUTING_STRATEGY", "hedging,timeout-retry")
+    with pytest.raises(ValueError, match="Unsupported ROUTING_STRATEGY combination"):
+        UpstreamPool()
