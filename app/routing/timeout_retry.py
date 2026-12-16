@@ -34,6 +34,7 @@ class _ReplicaState:
     failures: int = 0
     ejected_until: float = 0.0
     trial_in_flight: bool = False
+    generation: int = 0
 
 
 class Policy(RoutingPolicy):
@@ -55,27 +56,34 @@ class Policy(RoutingPolicy):
             return True
         return now >= state.ejected_until and not state.trial_in_flight
 
-    def pick(self, exclude: str | None = None) -> str:
+    def _ordered_urls(self, exclude: str | None) -> tuple[tuple[str, ...], tuple[str, ...]]:
         start = next(self._counter)
         ordered = tuple(self.urls[(start + i) % len(self.urls)] for i in range(len(self.urls)))
-        others = tuple(u for u in ordered if u != exclude) or ordered
-        if self._health:
-            if exclude is None and (probe := self._health.probe_due()) is not None:
-                return probe
-            return (
-                self._health.closed(others)
-                or self._health.closed(ordered)
-                or self._health.preferred(others)
-            )[0]
+        return ordered, tuple(u for u in ordered if u != exclude) or ordered
 
+    def pick(self, exclude: str | None = None) -> str:
+        if self._health is None:
+            return self._pick_standalone(exclude)[0]
+        ordered, others = self._ordered_urls(exclude)
+        if exclude is None and (probe := self._health.probe_due()) is not None:
+            return probe
+        return (
+            self._health.closed(others)
+            or self._health.closed(ordered)
+            or self._health.preferred(others)
+        )[0]
+
+    def _pick_standalone(self, exclude: str | None) -> tuple[str, bool]:
+        ordered, others = self._ordered_urls(exclude)
         now = monotonic()
         url = next((u for u in others if self._available(u, now)), None)
         if url is None:
             url = next((u for u in ordered if self._available(u, now)), others[0])
         state = self._state[url]
-        if state.ejected_until > 0 and now >= state.ejected_until:
+        eligible = self._available(url, now)
+        if eligible and state.ejected_until > 0:
             state.trial_in_flight = True
-        return url
+        return url, eligible
 
     def _record(self, url: str, ok: bool) -> None:
         state = self._state[url]
@@ -88,13 +96,24 @@ class Policy(RoutingPolicy):
         state.failures += 1
         if was_trial or state.failures >= self.eject_after:
             state.ejected_until = monotonic() + self.eject_cooldown
+            state.generation += 1
 
     def _release_trial(self, url: str) -> None:
         self._state[url].trial_in_flight = False
 
     async def send(self, payload: dict, request_fn: RequestFn) -> tuple[int, dict]:
+        track_result = False
+
+        def pick(exclude: str | None) -> str:
+            nonlocal track_result
+            if self._health is not None:
+                return self.pick(exclude)
+            url, track_result = self._pick_standalone(exclude)
+            return url
+
         async def attempt(url: str, timeout: float) -> tuple[int, dict]:
             observation = self._health.begin(url) if self._health else None
+            generation = self._state[url].generation if track_result else None
             bad = None
             try:
                 status, body = await asyncio.wait_for(request_fn(url, timeout=timeout), timeout)
@@ -107,13 +126,14 @@ class Policy(RoutingPolicy):
             finally:
                 if observation is not None:
                     self._health.finish(observation, bad)
-                elif bad is None:
-                    self._release_trial(url)
-                else:
-                    self._record(url, ok=not bad)
+                elif generation is not None and generation == self._state[url].generation:
+                    if bad is None:
+                        self._release_trial(url)
+                    else:
+                        self._record(url, ok=not bad)
 
         return await send_with_retries(
-            self.pick,
+            pick,
             attempt,
             max_attempts=self.max_attempts,
             attempt_timeout=self.attempt_timeout,

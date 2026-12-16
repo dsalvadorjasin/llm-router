@@ -848,6 +848,51 @@ def test_timeout_retry_failed_trial_reejects_and_only_one_trial_in_flight(monkey
     assert [policy.pick() for _ in range(4)] == [urls[1]] * 4
 
 
+def test_timeout_retry_late_success_does_not_readmit_ejected_replica(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr("app.routing.timeout_retry.monotonic", lambda: clock[0])
+    hits = []
+
+    async def run():
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def handler(request):
+            host = request.url.host
+            hits.append(host)
+            if host == "u1":
+                if hits.count("u1") == 1:
+                    started.set()
+                    await finish.wait()
+                elif hits.count("u1") == 2:
+                    return httpx.Response(503, json={"detail": "busy"})
+            return httpx.Response(200, json={"completion": host})
+
+        pool = _timeout_retry_pool(
+            monkeypatch, handler, ["http://u1", "http://u2"],
+            MAX_ATTEMPTS=1, EJECT_AFTER=1, EJECT_COOLDOWN_S=5,
+        )
+        older = asyncio.create_task(pool.forward({}))
+        try:
+            await started.wait()
+            assert await pool.forward({}) == (200, {"completion": "u2"})
+            assert (await pool.forward({}))[0] == 503
+            finish.set()
+            assert await older == (200, {"completion": "u1"})
+            assert await pool.forward({}) == (200, {"completion": "u2"})
+            assert await pool.forward({}) == (200, {"completion": "u2"})
+            clock[0] += 5
+            assert await pool.forward({}) == (200, {"completion": "u2"})
+            assert await pool.forward({}) == (200, {"completion": "u1"})
+        finally:
+            finish.set()
+            await asyncio.gather(older, return_exceptions=True)
+            await pool.aclose()
+
+    asyncio.run(asyncio.wait_for(run(), 2))
+    assert hits == ["u1", "u2", "u1", "u2", "u2", "u2", "u1"]
+
+
 def test_timeout_retry_with_breaker_uses_one_sender_and_one_health_policy(
     monkeypatch, breaker_clock
 ):
