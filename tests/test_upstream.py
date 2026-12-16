@@ -120,10 +120,12 @@ def hedging_env(monkeypatch):
     return monkeypatch
 
 
-def _run_hedging(handler, count=1):
+def _run_hedging(handler, count=1, *, medians=None):
     async def run():
         pool = UpstreamPool(transport=httpx.MockTransport(handler))
         try:
+            if medians is not None:
+                pool._policy._medians.update(medians)
             payload = {"prompt": "p"}
             results = [await asyncio.wait_for(pool.forward(payload), 2) for _ in range(count)]
             return results, pool._policy
@@ -133,7 +135,7 @@ def _run_hedging(handler, count=1):
     return asyncio.run(run())
 
 
-def test_hedging_fast_primary_uses_round_robin_without_a_hedge(hedging_env, caplog):
+def test_hedging_fast_primary_explores_each_replica_without_a_hedge(hedging_env, caplog):
     hits = []
 
     async def handler(request):
@@ -144,9 +146,13 @@ def test_hedging_fast_primary_uses_round_robin_without_a_hedge(hedging_env, capl
         results, policy = _run_hedging(handler, count=100)
 
     assert results == [(200, {"completion": "ok"})] * 100
-    assert hits == ["u1", "u2", "u3"] * 33 + ["u1"]
+    assert hits[:3] == ["u1", "u2", "u3"]
+    assert len(hits) == 100
     assert (policy.total_requests, policy.hedged_requests, policy.hedge_rate) == (100, 0, 0.0)
-    assert caplog.messages == ["hedging stats: total=100 hedged=0 hedge_rate=0.000000"]
+    assert caplog.messages == [
+        "hedging stats: total=100 hedged=0 hedge_rate=0.000000 "
+        "total_attempts=100 extra_load=0.000000"
+    ]
 
 
 def test_hedging_slow_primary_is_cancelled_when_hedge_wins(hedging_env):
@@ -172,6 +178,8 @@ def test_hedging_slow_primary_is_cancelled_when_hedge_wins(hedging_env):
 
 @pytest.mark.parametrize("bad_hedge", ["5xx", "invalid-json", "non-dict"])
 def test_hedging_bad_hedge_waits_for_primary(hedging_env, bad_hedge):
+    hedging_env.setenv("LLM_SERVICE_URLS", "http://u1:9000,http://u2:9000")
+    hedging_env.setenv("HEDGE_MAX_INFLIGHT_PER_REPLICA", "1")
     hits = []
     hedge_sent = asyncio.Event()
 
@@ -274,3 +282,94 @@ def test_hedging_requires_an_upstream_url(hedging_env):
     hedging_env.setenv("LLM_SERVICE_URLS", "")
     with pytest.raises(ValueError, match="at least one upstream URL"):
         UpstreamPool()
+
+
+def test_hedging_third_attempt_waits_for_second_delay_and_cancels_both_losers(hedging_env):
+    hits = []
+    cancelled = []
+
+    async def handler(request):
+        host = request.url.host
+        hits.append((host, asyncio.get_running_loop().time()))
+        if host == "u3":
+            return httpx.Response(200, json={"completion": "third"})
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.append(host)
+            raise
+
+    results, policy = _run_hedging(handler)
+    assert results == [(200, {"completion": "third"})]
+    assert [host for host, _ in hits] == ["u1", "u2", "u3"]
+    assert all(following[1] - previous[1] >= 0.009 for previous, following in zip(hits, hits[1:]))
+    assert sorted(cancelled) == ["u1", "u2"]
+    assert set(policy._medians) == {"http://u3:9000"}
+    assert policy.total_attempts == 3
+    assert policy.extra_load == 2
+
+
+@pytest.mark.parametrize(
+    ("second_median", "expected_hits"),
+    [(0.031, ["u1", "u2", "u1"]), (0.05, ["u1", "u1", "u2"])],
+)
+def test_hedging_prefers_fast_replicas_and_never_has_three_tries_on_one(
+    hedging_env, second_median, expected_hits
+):
+    hits = []
+
+    async def handler(request):
+        hits.append(request.url.host)
+        if len(hits) < 3:
+            await asyncio.Future()
+        return httpx.Response(200, json={"completion": "third"})
+
+    medians = {"http://u1:9000": 0.03, "http://u2:9000": second_median, "http://u3:9000": 0.2}
+    results, _ = _run_hedging(handler, medians=medians)
+    assert hits == expected_hits
+    assert results == [(200, {"completion": "third"})]
+
+
+def test_hedging_delay_uses_the_fastest_recent_median(hedging_env):
+    hedging_env.delenv("HEDGE_DELAY_MS")
+    hedging_env.setenv("HEDGE_DELAY_MULTIPLIER", "1.25")
+    hedging_env.setenv("HEDGE_MIN_DELAY_MS", "1")
+
+    async def handler(request):
+        await asyncio.sleep({"u1": 0.02, "u2": 0.006, "u3": 0.01}[request.url.host])
+        return httpx.Response(200, json={"completion": "ok"})
+
+    _, policy = _run_hedging(handler, count=2)
+    assert policy._medians["http://u2:9000"] < policy._medians["http://u1:9000"]
+    assert policy._hedge_delay() == pytest.approx(policy._medians["http://u2:9000"] * 1.25)
+
+
+@pytest.mark.parametrize("failure", ["5xx", "malformed", "exception"])
+def test_hedging_failure_frees_an_attempt_slot_while_others_are_pending(hedging_env, failure):
+    hedging_env.setenv(
+        "LLM_SERVICE_URLS", "http://u1:9000,http://u2:9000,http://u3:9000,http://u4:9000"
+    )
+    hits = []
+    third_launched = asyncio.Event()
+
+    async def handler(request):
+        host = request.url.host
+        hits.append(host)
+        if host == "u2":
+            await third_launched.wait()
+            if failure == "5xx":
+                return httpx.Response(503, json={"detail": "busy"})
+            if failure == "malformed":
+                return httpx.Response(200, json=["wrong shape"])
+            raise httpx.ReadError("unavailable")
+        if host == "u4":
+            return httpx.Response(200, json={"completion": "replacement"})
+        if host == "u3":
+            third_launched.set()
+        await asyncio.Future()
+
+    results, policy = _run_hedging(handler)
+    assert hits == ["u1", "u2", "u3", "u4"]
+    assert results == [(200, {"completion": "replacement"})]
+    assert set(policy._medians) == {"http://u4:9000"}
+    assert policy.total_attempts == 4
