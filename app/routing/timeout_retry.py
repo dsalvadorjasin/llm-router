@@ -35,7 +35,7 @@ class _ReplicaState:
 class Policy(RoutingPolicy):
     def __init__(self, urls: list[str]):
         super().__init__(urls)
-        self.attempt_timeout = _env_float("TIMEOUT_RETRY_ATTEMPT_TIMEOUT_MS", 180) / 1000
+        self.attempt_timeout = _env_float("TIMEOUT_RETRY_ATTEMPT_TIMEOUT_MS", 170) / 1000
         self.final_timeout = _env_float("TIMEOUT_RETRY_FINAL_TIMEOUT_S", 10)
         self.max_attempts = max(1, int(_env_float("TIMEOUT_RETRY_MAX_ATTEMPTS", 4)))
         self.eject_after = max(1, int(_env_float("TIMEOUT_RETRY_EJECT_AFTER", 3)))
