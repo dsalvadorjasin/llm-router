@@ -69,7 +69,9 @@ class Policy(RoutingPolicy):
             )[0]
 
         now = monotonic()
-        url = next((u for u in others if self._available(u, now)), others[0])
+        url = next((u for u in others if self._available(u, now)), None)
+        if url is None:
+            url = next((u for u in ordered if self._available(u, now)), others[0])
         state = self._state[url]
         if state.ejected_until > 0 and now >= state.ejected_until:
             state.trial_in_flight = True

@@ -729,6 +729,32 @@ def test_timeout_retry_final_attempt_gets_long_timeout(monkeypatch):
     assert hits == ["u1", "u2", "u1"]
 
 
+def test_timeout_retry_gives_final_deadline_to_only_available_replica(monkeypatch):
+    hits = []
+
+    async def handler(request):
+        hits.append((request.url.host, request.extensions["timeout"]["read"]))
+        if request.url.host == "u1" and len(hits) == 2:
+            return httpx.Response(200, json={"completion": "ok"})
+        return httpx.Response(503, json={"detail": "busy"})
+
+    async def run():
+        urls = ["http://u1", "http://u2"]
+        pool = _timeout_retry_pool(
+            monkeypatch, handler, urls, MAX_ATTEMPTS=2,
+            ATTEMPT_TIMEOUT_MS=100, FINAL_TIMEOUT_S=5, EJECT_AFTER=2,
+        )
+        pool._policy._record(urls[1], ok=False)
+        pool._policy._record(urls[1], ok=False)
+        try:
+            return await pool.forward({})
+        finally:
+            await pool.aclose()
+
+    assert asyncio.run(run()) == (200, {"completion": "ok"})
+    assert hits == [("u1", 0.1), ("u1", 5.0)]
+
+
 def test_timeout_retry_returns_last_5xx_and_raises_last_error(monkeypatch):
     async def busy(request):
         return httpx.Response(503, json={"detail": "busy"})
