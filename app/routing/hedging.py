@@ -14,7 +14,10 @@ _PROBE_INTERVAL = 64
 
 def _valid(response: tuple[int, dict]) -> bool:
     status, body = response
-    return status < 500 and isinstance(body, dict)
+    if status >= 500 or not isinstance(body, dict):
+        return False
+    completion = body.get("completion")
+    return status != 200 or (isinstance(completion, str) and bool(completion))
 
 
 class Policy(RoutingPolicy):
@@ -186,7 +189,10 @@ class Policy(RoutingPolicy):
                     else:
                         if _valid(response):
                             return response
-                        last_response = response
+                        last_response = (
+                            (502, {"detail": "invalid upstream completion"})
+                            if response[0] == 200 else response
+                        )
                     failed.add(url)
                     failures += 1
         finally:

@@ -177,7 +177,7 @@ def test_hedging_slow_primary_is_cancelled_when_hedge_wins(hedging_env):
     assert (policy.total_requests, policy.hedged_requests, policy.hedge_rate) == (1, 1, 1.0)
 
 
-@pytest.mark.parametrize("bad_hedge", ["5xx", "invalid-json", "non-dict"])
+@pytest.mark.parametrize("bad_hedge", ["5xx", "invalid-json", "non-dict", "missing-completion"])
 def test_hedging_bad_hedge_waits_for_primary(hedging_env, bad_hedge):
     hedging_env.setenv("LLM_SERVICE_URLS", "http://u1:9000,http://u2:9000")
     hedging_env.setenv("HEDGE_MAX_INFLIGHT_PER_REPLICA", "1")
@@ -195,11 +195,23 @@ def test_hedging_bad_hedge_waits_for_primary(hedging_env, bad_hedge):
             return httpx.Response(503, json={"detail": "busy"})
         if bad_hedge == "invalid-json":
             return httpx.Response(200, content=b"invalid")
+        if bad_hedge == "missing-completion":
+            return httpx.Response(200, json={"usage": {}})
         return httpx.Response(200, json=["wrong shape"])
 
     results, _ = _run_hedging(handler)
     assert results == [(200, {"completion": "primary"})]
     assert hits == ["u1", "u2"]
+
+
+def test_hedging_returns_bad_gateway_if_no_attempt_has_a_completion(hedging_env):
+    hedging_env.setenv("LLM_SERVICE_URLS", "http://u1:9000")
+
+    async def handler(request):
+        return httpx.Response(200, json={"completion": ""})
+
+    results, _ = _run_hedging(handler)
+    assert results == [(502, {"detail": "invalid upstream completion"})]
 
 
 @pytest.mark.parametrize("primary_failure", ["5xx", "exception"])
@@ -585,17 +597,17 @@ def test_hedging_with_breaker_prefers_healthy_replicas_and_recovers(
                     return httpx.Response(503, json={"detail": "busy"})
                 case 2:
                     await asyncio.Future()
-        return httpx.Response(200, json={"host": host})
+        return httpx.Response(200, json={"completion": host})
 
     async def run():
         urls = ["http://u1", "http://u2"]
         pool = UpstreamPool(urls=urls, transport=httpx.MockTransport(handler))
         try:
-            assert await pool.forward({}) == (200, {"host": "u2"})
-            assert await pool.forward({}) == (200, {"host": "u2"})
+            assert await pool.forward({}) == (200, {"completion": "u2"})
+            assert await pool.forward({}) == (200, {"completion": "u2"})
             breaker_clock[0] += 5
-            assert await pool.forward({}) == (200, {"host": "u2"})
-            assert await pool.forward({}) == (200, {"host": "u1"})
+            assert await pool.forward({}) == (200, {"completion": "u2"})
+            assert await pool.forward({}) == (200, {"completion": "u1"})
             assert pool._policy._health.closed(tuple(urls)) == tuple(urls)
         finally:
             await pool.aclose()
