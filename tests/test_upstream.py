@@ -525,3 +525,46 @@ def test_circuit_breaker_retries_failures_up_to_final_attempt(monkeypatch, break
 
     asyncio.run(run())
     assert hits == ["u1", "u2", "u1"]
+
+
+@pytest.mark.parametrize("strategy", ["hedging,circuit-breaker", "circuit-breaker, hedging"])
+def test_hedging_with_breaker_prefers_healthy_replicas_and_recovers(
+    monkeypatch, breaker_clock, strategy, caplog
+):
+    monkeypatch.setenv("ROUTING_STRATEGY", strategy)
+    monkeypatch.setenv("CB_MIN_SAMPLES", "1")
+    monkeypatch.setenv("HEDGE_DELAY_MS", "10")
+    monkeypatch.setenv("CB_ATTEMPT_TIMEOUT_SECONDS", "0.001")
+    hits = []
+
+    async def handler(request):
+        host = request.url.host
+        hits.append(host)
+        if host == "u1":
+            match hits.count("u1"):
+                case 1:
+                    return httpx.Response(503, json={"detail": "busy"})
+                case 2:
+                    await asyncio.Future()
+        return httpx.Response(200, json={"host": host})
+
+    async def run():
+        urls = ["http://u1", "http://u2"]
+        pool = UpstreamPool(urls=urls, transport=httpx.MockTransport(handler))
+        try:
+            assert await pool.forward({}) == (200, {"host": "u2"})
+            assert await pool.forward({}) == (200, {"host": "u2"})
+            breaker_clock[0] += 5
+            assert await pool.forward({}) == (200, {"host": "u2"})
+            assert await pool.forward({}) == (200, {"host": "u1"})
+            assert pool._policy._health.closed(tuple(urls)) == tuple(urls)
+        finally:
+            await pool.aclose()
+
+    with caplog.at_level("INFO", logger="app.upstream"):
+        asyncio.run(asyncio.wait_for(run(), 2))
+    assert hits == ["u1", "u2", "u2", "u1", "u2", "u1"]
+    assert caplog.messages == [
+        f"upstream stats: strategy={strategy} requests=4 attempts=6 "
+        "multi_attempt=2 extra_load=0.500000"
+    ]

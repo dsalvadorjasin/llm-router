@@ -6,6 +6,7 @@ from math import inf
 from statistics import median
 
 from . import RequestFn, RoutingPolicy
+from .circuit_breaker import Observation, ReplicaHealth
 
 logger = logging.getLogger(__name__)
 _PROBE_INTERVAL = 64
@@ -17,7 +18,7 @@ def _valid(response: tuple[int, dict]) -> bool:
 
 
 class Policy(RoutingPolicy):
-    def __init__(self, urls: list[str]):
+    def __init__(self, urls: list[str], *, health: ReplicaHealth | None = None):
         super().__init__(urls)
         if not self.urls:
             raise ValueError("Hedging requires at least one upstream URL")
@@ -34,6 +35,7 @@ class Policy(RoutingPolicy):
         if min(window, self._max_attempts, self._max_inflight, self._max_failures) < 1:
             raise ValueError("Hedging window and limits must be positive")
         self._latencies = {url: deque(maxlen=window) for url in self.urls}
+        self._health = health
         self._can_hedge = len(self._latencies) > 1
         self._medians: dict[str, float] = {}
         self._next_probe: dict[str, int] = {}
@@ -53,14 +55,20 @@ class Policy(RoutingPolicy):
     def _hedge_delay(self) -> float:
         if self._fixed_delay is not None:
             return self._fixed_delay
-        if not self._medians:
+        candidates = self._health.preferred(self.urls) if self._health else self.urls
+        fastest = min((self._medians[url] for url in candidates if url in self._medians), default=None)
+        if fastest is None:
             return self._fallback_delay
-        return max(self._min_delay, min(self._medians.values()) * self._delay_multiplier)
+        return max(self._min_delay, fastest * self._delay_multiplier)
 
     def pick(self) -> str:
+        if self._health and (probe := self._health.probe_due()) is not None:
+            return probe
         index = self._primary_picks % len(self.urls)
         self._primary_picks += 1
         ordered = self.urls[index:] + self.urls[:index]
+        if self._health:
+            ordered = self._health.preferred(ordered)
         probe = next(
             (
                 url for url in ordered
@@ -72,7 +80,7 @@ class Policy(RoutingPolicy):
         if probe is not None:
             self._next_probe[probe] = self._primary_picks + _PROBE_INTERVAL
             return probe
-        fastest = min(self._medians.values(), default=inf)
+        fastest = min((self._medians.get(url, inf) for url in ordered), default=inf)
         return next(url for url in ordered if self._medians.get(url, inf) <= fastest * 1.05)
 
     def _hedge_target(
@@ -80,8 +88,11 @@ class Policy(RoutingPolicy):
     ) -> str | None:
         index = self.urls.index(primary) + 1
         ordered = self.urls[index:] + self.urls[:index]
+        candidates = tuple(url for url in ordered if url not in failed and inflight[url] < self._max_inflight)
+        if self._health:
+            candidates = self._health.preferred(candidates)
         return min(
-            (url for url in ordered if url not in failed and inflight[url] < self._max_inflight),
+            candidates,
             key=lambda url: (
                 self._medians.get(url, inf) * (1 + 0.1 * inflight[url]),
                 inflight[url],
@@ -114,9 +125,21 @@ class Policy(RoutingPolicy):
             finally:
                 completion_order[number] = len(completion_order)
 
+        def observe(task: asyncio.Task, observation: Observation) -> None:
+            if task.cancelled():
+                bad = None
+            elif task.exception() is not None:
+                bad = True
+            else:
+                bad = not _valid(task.result())
+            self._health.finish(observation, bad)
+
         def launch(url: str) -> float:
             number = len(tasks)
+            observation = self._health.begin(url) if self._health else None
             task = asyncio.create_task(attempt(url, number))
+            if observation is not None:
+                task.add_done_callback(lambda completed: observe(completed, observation))
             tasks[task] = (url, number)
             pending.add(task)
             inflight[url] += 1
@@ -150,8 +173,8 @@ class Policy(RoutingPolicy):
                 )
                 if not done and target is not None:
                     target = self._hedge_target(primary_url, inflight, failed)
-                    assert target is not None
-                    hedge_at = launch(target)
+                    if target is not None:
+                        hedge_at = launch(target)
 
                 for task in sorted(done, key=lambda t: completion_order[tasks[t][1]]):
                     url, _ = tasks[task]

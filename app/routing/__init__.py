@@ -33,6 +33,15 @@ class RoutingPolicy(ABC):
 
 def load_policy(strategy: str, urls: list[str]) -> RoutingPolicy:
     """Load the Policy class from the module matching the strategy name."""
+    names = tuple(name.strip() for name in strategy.split(","))
+    if len(names) > 1:
+        if len(names) == 2 and set(names) == {"hedging", "circuit-breaker"}:
+            from .circuit_breaker import ReplicaHealth
+            from .hedging import Policy
+
+            return Policy(urls, health=ReplicaHealth(urls))
+        raise ValueError(f"Unsupported ROUTING_STRATEGY combination: {strategy!r}")
+    strategy = names[0]
     if not re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", strategy):
         raise ValueError(f"Unknown ROUTING_STRATEGY: {strategy!r}")
     module_name = f"{__name__}.{strategy.replace('-', '_')}"
