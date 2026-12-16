@@ -527,6 +527,45 @@ def test_circuit_breaker_retries_failures_up_to_final_attempt(monkeypatch, break
     assert hits == ["u1", "u2", "u1"]
 
 
+def test_standalone_breaker_uses_primary_picker_and_default_retry_schedule(
+    monkeypatch, breaker_clock
+):
+    monkeypatch.delenv("CB_ATTEMPT_TIMEOUT_SECONDS")
+    monkeypatch.delenv("CB_FINAL_TIMEOUT_SECONDS", raising=False)
+    hits = []
+    deadlines = []
+    wait_for = asyncio.wait_for
+
+    async def record_deadline(attempt, timeout):
+        deadlines.append(timeout)
+        return await wait_for(attempt, timeout)
+
+    async def handler(request):
+        host = request.url.host
+        hits.append(host)
+        if host == "u3":
+            return httpx.Response(503, json={"detail": "busy"})
+        if host == "u1":
+            raise httpx.ReadError("unavailable")
+        return httpx.Response(200, json={"host": host})
+
+    async def run():
+        pool = UpstreamPool(
+            urls=["http://u1", "http://u2", "http://u3"],
+            transport=httpx.MockTransport(handler),
+        )
+        monkeypatch.setattr(pool._policy, "pick", lambda: "http://u3")
+        try:
+            assert await pool.forward({}) == (200, {"host": "u2"})
+        finally:
+            await pool.aclose()
+
+    monkeypatch.setattr(circuit_breaker.asyncio, "wait_for", record_deadline)
+    asyncio.run(run())
+    assert hits == ["u3", "u1", "u2"]
+    assert deadlines == [0.19, 0.19, 5.0]
+
+
 @pytest.mark.parametrize("strategy", ["hedging,circuit-breaker", "circuit-breaker, hedging"])
 def test_hedging_with_breaker_prefers_healthy_replicas_and_recovers(
     monkeypatch, breaker_clock, strategy, caplog

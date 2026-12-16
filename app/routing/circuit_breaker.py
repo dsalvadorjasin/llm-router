@@ -1,7 +1,6 @@
 import asyncio
 from collections import deque
 from dataclasses import dataclass
-from functools import partial
 from itertools import cycle
 from os import environ
 from time import monotonic
@@ -9,7 +8,6 @@ from time import monotonic
 import httpx
 
 from . import RequestFn, RoutingPolicy
-from ._retry import send_with_retries
 
 
 @dataclass
@@ -127,7 +125,7 @@ class Policy(RoutingPolicy):
         return self._pick()
 
     def _pick(self, avoid: str | None = None) -> str:
-        if avoid is None and (due := self._health.probe_due()) is not None:
+        if (due := self._health.probe_due()) is not None and avoid is None:
             return due
         closed = set(self._health.closed(self.urls))
         if closed - {avoid}:
@@ -137,19 +135,22 @@ class Policy(RoutingPolicy):
         return self._health.fallback(self.urls, avoid)
 
     async def send(self, payload: dict, request_fn: RequestFn) -> tuple[int, dict]:
+        url = self.pick()
         if not self._attempt_timeout:
-            return await self._attempt(request_fn, self.pick(), None)
-        return await send_with_retries(
-            self._pick,
-            partial(self._attempt, request_fn),
-            max_attempts=3,
-            attempt_timeout=self._attempt_timeout,
-            final_timeout=self._final_timeout,
-            retry_errors=(TimeoutError, httpx.RequestError),
-        )
+            return await self._attempt(url, request_fn)
+
+        for _ in range(2):
+            try:
+                result = await self._attempt(url, request_fn, self._attempt_timeout)
+                if result[0] < 500:
+                    return result
+            except (TimeoutError, httpx.RequestError):
+                pass
+            url = self._pick(avoid=url)
+        return await self._attempt(url, request_fn, self._final_timeout)
 
     async def _attempt(
-        self, request_fn: RequestFn, url: str, timeout: float | None
+        self, url: str, request_fn: RequestFn, timeout: float | None = None
     ) -> tuple[int, dict]:
         observation = self._health.begin(url)
         bad = None
