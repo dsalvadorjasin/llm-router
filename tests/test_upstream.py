@@ -7,6 +7,7 @@ import pytest
 
 from app.config import upstream_urls
 from app.routing import RoutingPolicy
+from app.routing import circuit_breaker
 from app.upstream import UpstreamPool
 
 
@@ -109,3 +110,154 @@ def test_unknown_routing_strategy(monkeypatch):
     monkeypatch.setenv("ROUTING_STRATEGY", "does-not-exist")
     with pytest.raises(ValueError, match="Unknown ROUTING_STRATEGY: 'does-not-exist'"):
         UpstreamPool()
+
+
+@pytest.fixture
+def breaker_clock(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(circuit_breaker, "monotonic", lambda: now[0])
+    monkeypatch.setenv("ROUTING_STRATEGY", "circuit-breaker")
+    monkeypatch.setenv("CB_LATENCY_SECONDS", "0.5")
+    monkeypatch.setenv("CB_COOLDOWN_SECONDS", "5")
+    monkeypatch.setenv("CB_BAD_RATE", "1")
+    monkeypatch.setenv("CB_ATTEMPT_TIMEOUT_SECONDS", "0")
+    monkeypatch.setenv("CB_MIN_SAMPLES", "2")
+    monkeypatch.setenv("CB_WINDOW", "2")
+    return now
+
+
+@pytest.mark.parametrize("problem", ["latency", "5xx", "transport"])
+def test_circuit_breaker_trips_after_minimum_samples(breaker_clock, problem):
+    hits = []
+
+    async def handler(request):
+        hits.append(request.url.host)
+        if request.url.host == "u1":
+            if problem == "latency":
+                breaker_clock[0] += 1
+            elif problem == "5xx":
+                return httpx.Response(503, json={"detail": "busy"})
+            else:
+                raise httpx.ConnectError("connection refused")
+        return httpx.Response(200, json={"completion": "ok"})
+
+    async def run():
+        pool = UpstreamPool(urls=["http://u1", "http://u2"], transport=httpx.MockTransport(handler))
+        try:
+            for index in range(6):
+                if problem == "transport" and index in (0, 2):
+                    with pytest.raises(httpx.ConnectError):
+                        await pool.forward({"prompt": "p"})
+                else:
+                    status, _ = await pool.forward({"prompt": "p"})
+                    assert status == (503 if problem == "5xx" and index in (0, 2) else 200)
+        finally:
+            await pool.aclose()
+
+    asyncio.run(run())
+    assert hits == ["u1", "u2", "u1", "u2", "u2", "u2"]
+
+
+def test_circuit_breaker_probes_once_then_reopens_or_closes(monkeypatch, breaker_clock):
+    monkeypatch.setenv("CB_MIN_SAMPLES", "1")
+
+    async def run():
+        probe_started = asyncio.Event()
+        probe_finished = asyncio.Event()
+        first_replica_hits = 0
+
+        async def handler(request):
+            nonlocal first_replica_hits
+            host = request.url.host
+            if host == "u1":
+                first_replica_hits += 1
+                if first_replica_hits == 2:
+                    probe_started.set()
+                    await probe_finished.wait()
+                if first_replica_hits <= 2:
+                    return httpx.Response(503, json={"host": host})
+            return httpx.Response(200, json={"host": host})
+
+        pool = UpstreamPool(urls=["http://u1", "http://u2"], transport=httpx.MockTransport(handler))
+        try:
+            assert await pool.forward({}) == (503, {"host": "u1"})
+            assert await pool.forward({}) == (200, {"host": "u2"})
+            breaker_clock[0] += 5
+            probe = asyncio.create_task(pool.forward({}))
+            await asyncio.wait_for(probe_started.wait(), 1)
+            assert await pool.forward({}) == (200, {"host": "u2"})
+            probe_finished.set()
+            assert await probe == (503, {"host": "u1"})
+            assert await pool.forward({}) == (200, {"host": "u2"})
+            breaker_clock[0] += 5
+            assert await pool.forward({}) == (200, {"host": "u1"})
+            assert await pool.forward({}) == (200, {"host": "u1"})
+        finally:
+            await pool.aclose()
+
+    asyncio.run(run())
+
+
+def test_circuit_breaker_falls_back_when_all_replicas_are_open(monkeypatch, breaker_clock):
+    monkeypatch.setenv("CB_MIN_SAMPLES", "1")
+
+    async def handler(request):
+        return httpx.Response(503, json={"host": request.url.host})
+
+    async def run():
+        pool = UpstreamPool(urls=["http://u1", "http://u2"], transport=httpx.MockTransport(handler))
+        try:
+            assert await pool.forward({}) == (503, {"host": "u1"})
+            breaker_clock[0] += 1
+            assert await pool.forward({}) == (503, {"host": "u2"})
+            assert await pool.forward({}) == (503, {"host": "u1"})
+        finally:
+            await pool.aclose()
+
+    asyncio.run(run())
+
+
+def test_circuit_breaker_retries_timeout_and_counts_it_as_failure(monkeypatch, breaker_clock):
+    monkeypatch.setenv("CB_MIN_SAMPLES", "1")
+    monkeypatch.setenv("CB_ATTEMPT_TIMEOUT_SECONDS", "0.01")
+    hits = []
+
+    async def handler(request):
+        host = request.url.host
+        hits.append(host)
+        assert request.content == b'{"prompt":"p"}'
+        if host == "u1":
+            await asyncio.Event().wait()
+        return httpx.Response(200, json={"host": host})
+
+    async def run():
+        pool = UpstreamPool(urls=["http://u1", "http://u2"], transport=httpx.MockTransport(handler))
+        try:
+            assert await pool.forward({"prompt": "p"}) == (200, {"host": "u2"})
+            assert await pool.forward({"prompt": "p"}) == (200, {"host": "u2"})
+        finally:
+            await pool.aclose()
+
+    asyncio.run(run())
+    assert hits == ["u1", "u2", "u2"]
+
+
+def test_circuit_breaker_retries_failures_up_to_final_attempt(monkeypatch, breaker_clock):
+    monkeypatch.setenv("CB_ATTEMPT_TIMEOUT_SECONDS", "0.01")
+    hits = []
+
+    async def handler(request):
+        hits.append(request.url.host)
+        if request.url.host == "u1":
+            return httpx.Response(503, json={"detail": "busy"})
+        raise httpx.ConnectError("connection refused")
+
+    async def run():
+        pool = UpstreamPool(urls=["http://u1", "http://u2"], transport=httpx.MockTransport(handler))
+        try:
+            assert await pool.forward({}) == (503, {"detail": "busy"})
+        finally:
+            await pool.aclose()
+
+    asyncio.run(run())
+    assert hits == ["u1", "u2", "u1"]
